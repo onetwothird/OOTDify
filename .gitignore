@@ -51,3 +51,4 @@ example
 
 # Firebase service-account keys must never be committed
 *-firebase-adminsdk-*.json
+/google-services.json
