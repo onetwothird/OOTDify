@@ -27,6 +27,7 @@ TRYON_MODEL_PATH at the weights to plug in a real model.
 from __future__ import annotations
 
 import atexit
+import ipaddress
 import logging
 import shutil
 import tempfile
@@ -36,6 +37,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
+from urllib.parse import urlparse
 
 import requests
 
@@ -225,15 +227,45 @@ class TryOnJobStore:
 # --------------------------------------------------------------------------
 # Pipeline
 # --------------------------------------------------------------------------
-def _is_own_wardrobe_ref(user_id: str, ref: str) -> bool:
-    """True for `wardrobe/<user_id>/<file>`, the only shape the app writes.
+def _is_own_storage_ref(user_id: str, bucket: str, ref: str) -> bool:
+    """True for `<bucket>/<user_id>/<file>`, the only shape the app writes.
 
     Rejects other users' paths, other buckets, `..` segments and external URLs,
     so a doctored row cannot make the server read someone else's image or an
     arbitrary URL.
     """
+    if not isinstance(ref, str):
+        return False
     parts = ref.split("/")
-    return len(parts) >= 3 and parts[0] == "wardrobe" and parts[1] == user_id and all(parts[2:]) and ".." not in parts
+    return len(parts) >= 3 and parts[0] == bucket and parts[1] == user_id and all(parts[2:]) and ".." not in parts
+
+
+def _is_own_wardrobe_ref(user_id: str, ref: str) -> bool:
+    """True for `wardrobe/<user_id>/<file>` — a garment in the caller's closet."""
+    return _is_own_storage_ref(user_id, "wardrobe", ref)
+
+
+def _is_public_http_url(ref: str) -> bool:
+    """True for plain http(s) to a public host (never localhost/private IPs).
+
+    Defense in depth for catalog image URLs: only those come from outside the
+    private buckets, and the server must never be pointed at its own network.
+    """
+    if not isinstance(ref, str):
+        return False
+    parsed = urlparse(ref)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    return not (
+        ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified
+    )
 
 
 def resolve_clothing_item(user_id: str, item_id: str) -> Optional[dict]:
@@ -258,10 +290,16 @@ def resolve_clothing_item(user_id: str, item_id: str) -> Optional[dict]:
 
 
 def _resolve_image_bytes(image_ref: str) -> bytes:
-    """Fetch an image from private storage (bucket path) or a public URL."""
+    """Fetch an image from private storage (bucket path) or a public URL.
+
+    External URLs only ever come from the backend-seeded catalog; anything else
+    is refused, so a user-written row can never turn this into an SSRF probe.
+    """
     if any(image_ref.startswith(prefix) for prefix in BUCKET_PREFIXES):
         bucket_name, object_path = image_ref.split("/", 1)
         return get_supabase().storage.from_(bucket_name).download(object_path)
+    if not _is_public_http_url(image_ref):
+        raise ValueError("Unsupported image reference.")
     resp = requests.get(image_ref, timeout=30)
     resp.raise_for_status()
     return resp.content
@@ -322,8 +360,10 @@ class TryOnPipeline:
         Ids may reference:
           * public.clothing            (shared catalog, image_url column)
           * public.clothing_items      (user's own wardrobe, image_url column)
-        Ownership of clothing_items is verified here (user_id filter), so a
-        user can never feed another user's wardrobe item into their try-on.
+        Ownership of clothing_items is verified here (user_id filter), and its
+        image_url must point inside the caller's own wardrobe folder: the column
+        is client-writable, so a doctored row must never become a server-side
+        fetch of another user's photo or an arbitrary URL.
         """
         rows: List[dict] = []
         if not clothing_ids:
@@ -351,7 +391,11 @@ class TryOnPipeline:
             .execute()
             .data
         )
-        item_map = {str(r["id"]): r for r in item_rows if r.get("image_url")}
+        item_map = {
+            str(r["id"]): r
+            for r in item_rows
+            if r.get("image_url") and _is_own_wardrobe_ref(user_id, r["image_url"])
+        }
         for cid in clothing_ids:
             if cid in item_map:
                 rows.append(item_map[cid])
@@ -407,8 +451,13 @@ class TryOnPipeline:
             # 2) Re-verify someone is there (defense in depth). A close face
             #    photo may not count as a "person" to the detector, so clear
             #    facial keypoints are enough.
+            #    The storage_path column is client-writable, so only the
+            #    caller's own `users/<uid>/…` object may be downloaded.
+            storage_path = body.get("storage_path") or ""
+            if not _is_own_storage_ref(user_id, "users", storage_path):
+                raise TryOnError("Body photo is no longer available. Upload a new one.")
             person_img = workdir / "person.jpg"
-            person_img.write_bytes(_resolve_image_bytes(body["storage_path"]))
+            person_img.write_bytes(_resolve_image_bytes(storage_path))
             analysis = analyze_body_image(str(person_img))
             pose = analysis.get("pose") or {}
             face_points = {

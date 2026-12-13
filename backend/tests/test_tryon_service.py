@@ -190,6 +190,88 @@ class TestResolveClothingItem:
         assert tryon_service.resolve_clothing_item("user-1", "i1") is None
 
 
+class TestResolveClothingRows:
+    """Wardrobe rows are client-writable, so their image_url is re-validated."""
+
+    def test_catalog_row_keeps_its_public_url(self, fake_client):
+        fake_client.responses = [
+            [{"id": "c1", "image_url": "https://cdn.example/c1.jpg", "name": "Tee", "category": "tops", "color": "white"}],
+            [],
+        ]
+        rows = TryOnPipeline._resolve_clothing_rows("user-1", ["c1"])
+        assert [r["id"] for r in rows] == ["c1"]
+
+    def test_own_item_inside_wardrobe_is_kept(self, fake_client):
+        fake_client.responses = [
+            [],
+            [{"id": "i1", "image_url": "wardrobe/user-1/i1.jpg", "name": "Tee", "category": "tops", "color": None}],
+        ]
+        rows = TryOnPipeline._resolve_clothing_rows("user-1", ["i1"])
+        assert [r["id"] for r in rows] == ["i1"]
+
+    @pytest.mark.parametrize(
+        "ref",
+        [
+            "wardrobe/user-2/x.jpg",
+            "users/user-2/x.jpg",
+            "wardrobe/user-1/../user-2/x.jpg",
+            "https://evil.example/x.jpg",
+            "http://169.254.169.254/latest",
+        ],
+    )
+    def test_wardrobe_row_with_foreign_or_external_ref_is_dropped(self, fake_client, ref):
+        fake_client.responses = [
+            [],
+            [{"id": "i1", "image_url": ref, "name": None, "category": "tops", "color": None}],
+        ]
+        assert TryOnPipeline._resolve_clothing_rows("user-1", ["i1"]) == []
+
+
+class TestResolveImageBytes:
+    @pytest.mark.parametrize(
+        "ref",
+        [
+            "file:///etc/passwd",
+            "ftp://cdn.example/x.jpg",
+            "http://localhost/x.jpg",
+            "http://127.0.0.1/x.jpg",
+            "http://169.254.169.254/latest",
+            "http://10.0.0.5/x.jpg",
+            "http://[::1]/x.jpg",
+        ],
+    )
+    def test_non_public_refs_are_refused_without_a_request(self, monkeypatch, ref):
+        monkeypatch.setattr(tryon_service.requests, "get", lambda *a, **k: pytest.fail("must not fetch"))
+        with pytest.raises(ValueError):
+            tryon_service._resolve_image_bytes(ref)
+
+    def test_public_https_url_is_fetched(self, monkeypatch):
+        class _Resp:
+            content = b"img"
+
+            def raise_for_status(self):
+                pass
+
+        monkeypatch.setattr(tryon_service.requests, "get", lambda url, timeout: _Resp())
+        assert tryon_service._resolve_image_bytes("https://cdn.example/x.jpg") == b"img"
+
+    def test_bucket_path_uses_private_storage(self, monkeypatch):
+        class _Bucket:
+            def __init__(self, name):
+                self.name = name
+
+            def download(self, path):
+                return f"{self.name}:{path}".encode()
+
+        class _Client:
+            def __init__(self):
+                self.storage = type("S", (), {"from_": staticmethod(_Bucket)})()
+
+        monkeypatch.setattr(tryon_service, "get_supabase", lambda: _Client())
+        got = tryon_service._resolve_image_bytes("wardrobe/user-1/x.jpg")
+        assert got == b"wardrobe:user-1/x.jpg"
+
+
 class TestPhotoTryOnPipeline:
     """The Gemini-era pipeline: preset models, photo kind, garment labels."""
 
@@ -270,6 +352,31 @@ class TestPhotoTryOnPipeline:
         with pytest.raises(TryOnError):
             pipeline._run_inner(
                 {"id": "j", "user_id": "user-1", "body_photo_id": "bp-1", "clothing_ids": ["c1"]}, "user-1", tmp_path
+            )
+
+    @pytest.mark.parametrize(
+        "storage_path",
+        [
+            "http://169.254.169.254/latest/meta-data",
+            "users/user-2/p.jpg",
+            "users/user-1/../user-2/p.jpg",
+            "tryons/user-1/p.jpg",
+            "",
+        ],
+    )
+    def test_body_photo_outside_own_folder_is_never_downloaded(
+        self, wired, monkeypatch, tmp_path, fake_client, storage_path
+    ):
+        pipeline, _ = wired
+        fake_client.responses = [[{"id": "bp-1", "storage_path": storage_path}]]
+        monkeypatch.setattr(
+            tryon_service, "_resolve_image_bytes", lambda ref: pytest.fail("must not download")
+        )
+        with pytest.raises(TryOnError):
+            pipeline._run_inner(
+                {"id": "j", "user_id": "user-1", "body_photo_id": "bp-1", "clothing_ids": ["c1"]},
+                "user-1",
+                tmp_path,
             )
 
 
