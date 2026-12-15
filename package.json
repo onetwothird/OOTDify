@@ -86,5 +86,23 @@
     "expo": "node scripts/dev.js expo",
     "dev": "node scripts/dev.js"
   },
-  "private": true
+  "private": true,
+  "overrides": {
+    "@jest/reporters": {
+      "glob": "^14.0.9"
+    },
+    "jest-config": {
+      "glob": "^14.0.9"
+    },
+    "jest-runtime": {
+      "glob": "^14.0.9"
+    },
+    "test-exclude": {
+      "glob": "^14.0.9",
+      "minimatch": "^11.0.13"
+    },
+    "@expo/fingerprint": {
+      "minimatch": "^11.0.13"
+    }
+  }
 }
